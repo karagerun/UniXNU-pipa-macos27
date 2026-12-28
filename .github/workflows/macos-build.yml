@@ -232,7 +232,11 @@ jobs:
           set -euo pipefail
           mkdir -p unixnu-deps
           git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
-          git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git unixnu-deps/Ath12kWifi
+          rm -rf unixnu-deps/Ath12kWifi
+          git init unixnu-deps/Ath12kWifi
+          git -C unixnu-deps/Ath12kWifi remote add origin https://github.com/UniXNU/Ath12kWifi.git
+          git -C unixnu-deps/Ath12kWifi fetch --depth 1 origin aa9a1b024ffb5ca782fda6a4f43c23e32f5383af
+          git -C unixnu-deps/Ath12kWifi checkout FETCH_HEAD
           git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-pipa
 
       - name: Update XnuPrelink for __NATIVE_RODATA fileset split
