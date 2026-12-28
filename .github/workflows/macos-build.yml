@@ -231,7 +231,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p unixnu-deps
-          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
+          rm -rf unixnu-deps/UniXNU
+          git init unixnu-deps/UniXNU
+          git -C unixnu-deps/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C unixnu-deps/UniXNU fetch --depth 1 origin 32f40716dffe7b051b6412dc8330e80bb00a63ca
+          git -C unixnu-deps/UniXNU checkout FETCH_HEAD
+          git -C unixnu-deps/UniXNU submodule update --init --recursive --depth 1
           rm -rf unixnu-deps/Ath12kWifi
           git init unixnu-deps/Ath12kWifi
           git -C unixnu-deps/Ath12kWifi remote add origin https://github.com/UniXNU/Ath12kWifi.git
