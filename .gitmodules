@@ -1,0 +1,27 @@
+[submodule "drivers/NativeUfs"]
+	path = drivers/PipaUfs
+	url = https://github.com/xVanTuring/PipaUfs.git
+	branch = pipa
+[submodule "drivers/NativeMobileDisplay"]
+	path = drivers/GopFramebuffer
+	url = https://github.com/UniXNU/GopFramebuffer.git
+	branch = main
+[submodule "drivers/NativeNovatekTouch"]
+	path = drivers/PipaNovatekTouch
+	url = https://github.com/xVanTuring/PipaNovatekTouch.git
+	branch = pipa
+[submodule "drivers/NativeAdreno"]
+	path = drivers/Adreno650
+	url = https://github.com/xVanTuring/Adreno650.git
+	branch = pipa
+[submodule "kits/ArmSmmu4K"]
+	path = kits/ArmSmmu4K
+	url = https://github.com/xVanTuring/ArmSmmu4K.git
+	branch = pipa
+[submodule "drivers/NativeMetal"]
+	path = drivers/AdrenoMetal
+	url = https://github.com/xVanTuring/AdrenoMetal.git
+	branch = pipa
+[submodule "drivers/ShengHidInput"]
+	path = drivers/ShengHidInput
+	url = https://github.com/UniXNU/ShengHidInput.git

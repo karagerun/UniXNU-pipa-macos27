@@ -1,0 +1,805 @@
+name: macOS UniXNU pipa Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_profile:
+        description: "Target OS profile(s) to build on Apple Silicon macOS runner"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - ipados-17.7.11
+          - ipados-27.0.1
+          - macos-27.3
+      uefi_release_tag:
+        description: "Private GitHub Release tag providing SILICIUM_UEFI.fd and pipa.dtb"
+        required: false
+        default: "uefi-pipa-v1"
+        type: string
+      enable_swpac_tier1:
+        description: "Run Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter on arm64e builds"
+        required: false
+        default: true
+        type: boolean
+      xcode:
+        description: "Xcode version on macos-26 (e.g. 26.6, or 'auto' to pick 26.6 / newest installed)"
+        required: false
+        default: "auto"
+        type: string
+      build_userdata:
+        description: "Also run full ./unixnu build userdata (requires ~20 GiB disk; otherwise dry-run)"
+        required: false
+        default: false
+        type: boolean
+      ipsw_url:
+        description: "Optional IPSW URL override (empty uses UniXNU OS profile default)"
+        required: false
+        default: ""
+        type: string
+      extra_boot_args:
+        description: "Optional space-separated extra --kernel-arg entries (e.g. 'pipa-camera=1 pipa-venus=1')"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}-${{ inputs.os_profile }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare-matrix:
+    name: Resolve OS Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build target OS matrix
+        id: set-matrix
+        env:
+          OS_PROFILE: ${{ inputs.os_profile }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          ALL = [
+              {
+                  "id": "ipados-17.7.11",
+                  "os_flag": "17",
+                  "profile": "ipados-17.7.11-21H461",
+                  "defconfig": "pipa_defconfig",
+                  "arm64e": False,
+              },
+              {
+                  "id": "ipados-27.0.1",
+                  "os_flag": "27",
+                  "profile": "ipados-27.0.1-24A446",
+                  "defconfig": "pipa_ipados27_defconfig",
+                  "arm64e": True,
+              },
+              {
+                  "id": "macos-27.3",
+                  "os_flag": "macos-27",
+                  "profile": "macos-27.3-26C5035r",
+                  "defconfig": "pipa_macos_defconfig",
+                  "arm64e": True,
+              },
+          ]
+
+          sel = os.environ["OS_PROFILE"]
+          chosen = ALL if sel == "all" else [row for row in ALL if row["id"] == sel]
+          if not chosen:
+              raise SystemExit(f"Unknown os_profile: {sel}")
+          payload = json.dumps({"include": chosen}, separators=(",", ":"))
+          print("Matrix:", payload)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={payload}\n")
+          PY
+
+  build:
+    name: Build ${{ matrix.id }} (${{ matrix.defconfig }})
+    needs: prepare-matrix
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    env:
+      TARGET_ID: ${{ matrix.id }}
+      OS_FLAG: ${{ matrix.os_flag }}
+      OS_PROFILE: ${{ matrix.profile }}
+      DEFCONFIG: ${{ matrix.defconfig }}
+      IS_ARM64E: ${{ matrix.arm64e }}
+      ENABLE_SWPAC_TIER1: ${{ inputs.enable_swpac_tier1 }}
+      UEFI_RELEASE_TAG: ${{ inputs.uefi_release_tag }}
+      BUILD_USERDATA: ${{ inputs.build_userdata }}
+      EXTRA_BOOT_ARGS: ${{ inputs.extra_boot_args }}
+    steps:
+      - name: Checkout UniXNU-pipa-macos27
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode and install Homebrew build tools
+        id: toolchain
+        env:
+          REQUESTED_XCODE: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED_XCODE" != "auto" ] && [ -n "$REQUESTED_XCODE" ]; then
+            DEV_DIR="/Applications/Xcode_${REQUESTED_XCODE}.app/Contents/Developer"
+            if [ ! -d "$DEV_DIR" ]; then
+              echo "::error::Requested Xcode not found at $DEV_DIR. Installed: $(ls -d /Applications/Xcode*.app 2>/dev/null | tr '\n' ' ')"
+              exit 1
+            fi
+          else
+            if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+              DEV_DIR="/Applications/Xcode_26.6.app/Contents/Developer"
+            else
+              CAND="$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+              if [ -z "$CAND" ] || [ ! -d "$CAND/Contents/Developer" ]; then
+                echo "::error::No Xcode installation found under /Applications"
+                exit 1
+              fi
+              DEV_DIR="$CAND/Contents/Developer"
+            fi
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV_DIR"
+
+          if [ "$(uname -m)" = "x86_64" ]; then
+            echo "Intel host: install LLVM tools from conda-forge (Homebrew has no x86_64 Tahoe bottles)"
+            TC="$RUNNER_TEMP/unixnu-tools"
+            export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba-root"
+            mkdir -p "$RUNNER_TEMP/mm"
+            curl -fsSL --retry 4 --retry-delay 3 -o "$RUNNER_TEMP/micromamba.tar.bz2" https://micro.mamba.pm/api/micromamba/osx-64/latest
+            tar -xjf "$RUNNER_TEMP/micromamba.tar.bz2" -C "$RUNNER_TEMP/mm" bin/micromamba || tar -xjf "$RUNNER_TEMP/micromamba.tar.bz2" -C "$RUNNER_TEMP/mm"
+            MAMBA="$RUNNER_TEMP/mm/bin/micromamba"
+            if [ ! -x "$MAMBA" ]; then MAMBA="$(find "$RUNNER_TEMP/mm" -type f -name micromamba | head -n 1)"; fi
+            test -x "$MAMBA"
+            "$MAMBA" create -y -q -p "$TC" -c conda-forge "llvm-tools=22.1.8" dtc unifdef lzfse bison glslang
+            echo "$TC/bin" >> "$GITHUB_PATH"
+            export PATH="$TC/bin:$PATH"
+            sudo mkdir -p /usr/local/opt
+            sudo ln -sfn "$TC" /usr/local/opt/llvm
+            sudo ln -sfn "$TC" /usr/local/opt/lld
+            echo "Building mtools from source"
+            curl -Ls https://ftp.gnu.org/gnu/mtools/mtools-4.0.44.tar.gz -o "$RUNNER_TEMP/mtools.tar.gz"
+            tar -xzf "$RUNNER_TEMP/mtools.tar.gz" -C "$RUNNER_TEMP"
+            (cd "$RUNNER_TEMP/mtools-4.0.44" && ./configure --prefix="$TC" --disable-floppyd && make -j4 && make install)
+          else
+            brew install llvm lld mtools dtc
+            if ! command -v unifdef >/dev/null 2>&1; then
+              brew install unifdef
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
+            if ! command -v lzfse >/dev/null 2>&1; then
+              brew install lzfse || true
+            fi
+          fi
+          if [ "$(uname -m)" = "x86_64" ] && ! command -v ipsw >/dev/null 2>&1; then
+            echo "Intel host: install blacktop ipsw CLI (AEA key fetch for payload build)"
+            mkdir -p "$RUNNER_TEMP/ipsw-cli"
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" -o "$RUNNER_TEMP/ipsw.tar.gz"
+            tar -xzf "$RUNNER_TEMP/ipsw.tar.gz" -C "$RUNNER_TEMP/ipsw-cli"
+            IPSW_BIN="$(find "$RUNNER_TEMP/ipsw-cli" -type f -name ipsw | head -n 1)"
+            test -n "$IPSW_BIN"
+            cp "$IPSW_BIN" "$TC/bin/ipsw"
+            chmod +x "$TC/bin/ipsw"
+            "$TC/bin/ipsw" version || true
+          fi
+
+          if command -v rustup >/dev/null 2>&1; then
+            echo "Installing rust-src for the active Rust toolchain (NativeMetal -Z build-std)"
+            rustup component add rust-src
+            rustup component list --installed | grep -E '^rust-src' || true
+          fi
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version || true
+          if [ -x "$(brew --prefix llvm)/bin/clang" ]; then "$(brew --prefix llvm)/bin/clang" --version | head -n 1; fi
+          llvm-nm --version | head -n 1
+          llvm-objcopy --version | head -n 1
+          mformat --version 2>&1 | head -n 1
+          command -v unifdef
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Clone upstream UniXNU, Ath12kWifi, and uefi-pipa (shallow)
+        run: |
+          set -euo pipefail
+          mkdir -p unixnu-deps
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
+          git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git unixnu-deps/Ath12kWifi
+          git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-pipa
+
+      - name: Update XnuPrelink for __NATIVE_RODATA fileset split
+        run: |
+          set -euo pipefail
+          KIT=unixnu-deps/UniXNU/kits/XnuPrelink
+          git -C "$KIT" fetch --depth 1 origin 0ac4483f0ae82dda136c6fb831e43ddeb7924c30
+          git -C "$KIT" checkout --detach FETCH_HEAD
+          git -C "$KIT" rev-parse HEAD
+          grep -q NATIVE_RODATA "$KIT/fileset_segmented.py"
+          grep -q NATIVE_RODATA "$KIT/fileset_layout.py"
+
+      - name: Support chained weak-import fixups in XnuPrelink
+        run: |
+          set -euo pipefail
+          KIT=unixnu-deps/UniXNU/kits/XnuPrelink
+          PATCH_FILE="$GITHUB_WORKSPACE/device/patches/xnuprelink/01-chained-weak-imports.patch"
+          test -f "$PATCH_FILE"
+          git -C "$KIT" apply --check --verbose "$PATCH_FILE"
+          git -C "$KIT" apply --verbose "$PATCH_FILE"
+          grep -q 'def chained_imports' "$KIT/kc_image.py"
+          grep -q unresolved_weak_bind_sites "$KIT/fileset_layout.py"
+          grep -q 'if fix}' "$KIT/fileset_match.py"
+          grep -q 'Unresolved weak lookup' "$KIT/fileset_emit.py"
+          python3 - "$KIT" <<'PY'
+          import ast, sys
+          from pathlib import Path
+          kit = Path(sys.argv[1])
+          for name in ("kc_image.py", "fileset_layout.py", "fileset_match.py", "fileset_emit.py"):
+              ast.parse((kit / name).read_text(encoding="utf-8"), filename=name)
+          print("XnuPrelink chained weak-import patch applied and parses")
+          PY
+
+      - name: Force native __TEXT split into __NATIVE_RODATA in XnuPrelink
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('unixnu-deps/UniXNU/kits/XnuPrelink/fileset_layout.py')
+          t = p.read_text(encoding='utf-8')
+          old = "        self.place_text()\n        const = self.roots['__DATA_CONST']"
+          new = ("        _text_sections = [s for s in getattr(native, 'sections', []) "
+                 "if s.get('segment') == '__TEXT' and s['size']]\n"
+                 "        if _text_sections:\n"
+                 "            self.place_text_split()\n"
+                 "        else:\n"
+                 "            self.place_text()\n"
+                 "        const = self.roots['__DATA_CONST']")
+          if new in t:
+              print('XnuPrelink already forces __TEXT split')
+          else:
+              if old not in t:
+                  raise SystemExit('fileset_layout.py place_text marker not found')
+              p.write_text(t.replace(old, new, 1), encoding='utf-8')
+              print('XnuPrelink forced __TEXT split placement')
+          PY
+
+      - name: Fetch UniXNU GopFramebuffer with legacy display sources
+        run: |
+          set -euo pipefail
+          rm -rf unixnu-deps/GopFramebuffer
+          git clone --filter=blob:none --no-checkout https://github.com/UniXNU/GopFramebuffer.git unixnu-deps/GopFramebuffer
+          git -C unixnu-deps/GopFramebuffer fetch --depth 1 origin 06b3fbf5d403ccf80c6b7395333945b3e47aa37a
+          git -C unixnu-deps/GopFramebuffer checkout FETCH_HEAD
+          grep -q NATIVE_LEGACY_MACOS unixnu-deps/GopFramebuffer/NativeLegacyDisplay.cpp
+
+      - name: Fetch Apple IONetworkingFamily-188 public headers
+        run: |
+          set -euo pipefail
+          rm -rf unixnu-deps/IONetworkingFamily-188
+          mkdir -p unixnu-deps/IONetworkingFamily-188
+          curl -fsSL https://codeload.github.com/apple-oss-distributions/IONetworkingFamily/tar.gz/refs/tags/IONetworkingFamily-188 | tar -xz -C unixnu-deps/IONetworkingFamily-188 --strip-components=1
+          test -f unixnu-deps/IONetworkingFamily-188/IONetworkController.h
+          test -f unixnu-deps/IONetworkingFamily-188/IOEthernetController.h
+
+      - name: Download verified SILICIUM_UEFI.fd and pipa.dtb from private release
+        id: uefi_assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          UEFI_DIR="$PWD/unixnu-deps/uefi-pipa"
+          ASSET_DIR="$RUNNER_TEMP/uefi-assets"
+          mkdir -p "$ASSET_DIR" "$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV" "$UEFI_DIR/Resources/DTBs"
+          gh release download "$UEFI_RELEASE_TAG" \
+            -R "${{ github.repository }}" \
+            -p "SILICIUM_UEFI.fd" \
+            -p "pipa.dtb" \
+            -D "$ASSET_DIR" \
+            --clobber
+          cp "$ASSET_DIR/SILICIUM_UEFI.fd" "$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          cp "$ASSET_DIR/pipa.dtb" "$UEFI_DIR/Resources/DTBs/pipa.dtb"
+          shasum -a 256 "$ASSET_DIR/SILICIUM_UEFI.fd" "$ASSET_DIR/pipa.dtb"
+          ls -la "$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" "$UEFI_DIR/Resources/DTBs/pipa.dtb"
+          echo "fd_path=$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" >> "$GITHUB_OUTPUT"
+          echo "dtb_path=$UEFI_DIR/Resources/DTBs/pipa.dtb" >> "$GITHUB_OUTPUT"
+
+      - name: Configure UniXNU defconfig, fetch sources, IPSW, and assemble tree
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_ATH12K_DIR: ${{ github.workspace }}/unixnu-deps/Ath12kWifi
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          mkdir -p "$OUT_DIR"
+
+          ipsw_url=$(jq -r '.inputs.ipsw_url // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$ipsw_url" ]; then
+            echo "::add-mask::$ipsw_url"
+            export UNIXNU_IPSW="$ipsw_url"
+          fi
+
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+
+          cd "$UNIXNU_DIR"
+          ./unixnu defconfig "$DEFCONFIG" -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu status --json -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" | tee "$RUNNER_TEMP/status-${TARGET_ID}.json"
+          ./unixnu fetch -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu ipsw info -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu ipsw fetch -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu tree -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+
+          WORK_DIR="$(python3 -c "import json; d=json.load(open('$RUNNER_TEMP/status-${TARGET_ID}.json')); print(d.get('work') or d.get('output') or '')")"
+          if [ -z "$WORK_DIR" ]; then
+            WORK_DIR="$OUT_DIR/pipa/$OS_PROFILE/${DEFCONFIG%_defconfig}"
+          fi
+          echo "work_dir=$WORK_DIR" >> "$GITHUB_OUTPUT"
+          echo "WORK_DIR=$WORK_DIR"
+
+      - name: Provide Adreno740 headers and NativeMetal sources
+        env:
+          WORK_DIR: ${{ steps.prepare.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WORK_DIR" ]; then echo "::error::WORK_DIR not resolved"; exit 1; fi
+          ADRENO_REV=0bd6c5e4528833401bd635224862c3f111587866
+          mkdir -p unixnu-deps
+          rm -rf unixnu-deps/Adreno740
+          git clone --filter=blob:none --no-checkout https://github.com/UniXNU/Adreno740.git unixnu-deps/Adreno740
+          git -C unixnu-deps/Adreno740 fetch --depth 1 origin "$ADRENO_REV"
+          git -C unixnu-deps/Adreno740 checkout --detach FETCH_HEAD
+          test -f unixnu-deps/Adreno740/NativeAdrenoABI.h
+          mkdir -p "$WORK_DIR/tree/drivers"
+          rm -rf "$WORK_DIR/tree/drivers/Adreno740"
+          cp -R unixnu-deps/Adreno740 "$WORK_DIR/tree/drivers/Adreno740"
+          test -f "$WORK_DIR/tree/drivers/Adreno740/NativeAdrenoABI.h"
+          NATIVE_METAL_REV=9a01f212d686912724da5e1ec4c2145da3fc2e72
+          rm -rf unixnu-deps/NativeMetal
+          git clone --filter=blob:none --no-checkout https://github.com/UniXNU/NativeMetal.git unixnu-deps/NativeMetal
+          git -C unixnu-deps/NativeMetal fetch --depth 1 origin "$NATIVE_METAL_REV"
+          git -C unixnu-deps/NativeMetal checkout --detach FETCH_HEAD
+          test -f unixnu-deps/NativeMetal/Cargo.toml
+          test -f device/patches/nativemetal/0001-a650-pipa-support.patch
+          git -C unixnu-deps/NativeMetal apply --verbose "$PWD/device/patches/nativemetal/0001-a650-pipa-support.patch"
+          echo "NATIVE_METAL_DIR=$PWD/unixnu-deps/NativeMetal" >> "$GITHUB_ENV"
+
+      - name: Pre-check XNU 12377 SW-PAC patch series context (arm64e diagnostics)
+        if: matrix.arm64e == true
+        continue-on-error: true
+        id: patch_check
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          mkdir -p "$RUNNER_TEMP/diag-${TARGET_ID}"
+          python3 - <<'PY' | tee "$RUNNER_TEMP/diag-${TARGET_ID}/swpac-patch-check.log"
+          import os, subprocess, sys
+          from pathlib import Path
+
+          unixnu = Path(os.environ["GITHUB_WORKSPACE"]) / "unixnu-deps/UniXNU"
+          device = Path(os.environ["GITHUB_WORKSPACE"]) / "device"
+          out = Path(os.environ["GITHUB_WORKSPACE"]) / "out"
+          sys.path.insert(0, str(unixnu / "scripts"))
+          from unixnu import cli, feeds, patches
+
+          argv = ["status", "-D", str(device), "--out", str(out), "--os", os.environ["OS_FLAG"]]
+          ctx = cli.Context(cli.parser().parse_args(argv))
+          mods = feeds.resolve(ctx)
+          plist = patches.plan(ctx, mods)
+          xnu_mod = mods.get(("refer", "xnu"))
+          print(f"Resolved {len(plist)} patches for {ctx.board['board']['os_profile']}")
+          print("XNU source:", xnu_mod.path if xnu_mod else None)
+          for p in plist:
+              if p.parent.name == "xnu-12377":
+                  print("SW-PAC patch:", p)
+                  r = subprocess.run(["git", "apply", "--stat", str(p)], capture_output=True, text=True)
+                  print(r.stdout.strip() or r.stderr.strip())
+          PY
+
+      - name: Build XNU kernel
+        id: kernel
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_ATH12K_DIR: ${{ github.workspace }}/unixnu-deps/Ath12kWifi
+          UNIXNU_GOP_FRAMEBUFFER: ${{ github.workspace }}/unixnu-deps/GopFramebuffer
+          PIPA_MACOS_KERNELCACHE: ${{ github.workspace }}/out/ipsw/26C5035r/kernelcache.decompressed
+          PIPA_IONETWORKING_FAMILY: ${{ github.workspace }}/unixnu-deps/IONetworkingFamily-188
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu build kernel runtime -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" --init-data 2>&1 | tee "$RUNNER_TEMP/kernel-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Diagnose native kernel chained-fixup imports
+        id: diag_fixups
+        if: always()
+        run: |
+          set -euo pipefail
+          WORK_DIR="${{ steps.prepare.outputs.work_dir || '' }}"
+          DIAG="$RUNNER_TEMP/diag-${TARGET_ID}"
+          mkdir -p "$DIAG"
+          NK="$WORK_DIR/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+          KC="$PWD/out/ipsw/26C5035r/kernelcache.decompressed"
+          { echo "WORK_DIR=$WORK_DIR"; ls -la "$NK" "$KC" 2>&1 || true; } > "$DIAG/diag-inputs.txt"
+          if [ -f "$NK" ]; then cp "$NK" "$DIAG/native-kernel.noctf"; fi
+          if [ -f "$KC" ]; then cp "$KC" "$DIAG/kernelcache.decompressed"; fi
+          python3 - "native=$NK" "cache=$KC" <<'PYEOF' 2>&1 | tee "$DIAG/diag-fixups.log" || true
+          #!/usr/bin/env python3
+          """Diagnose LC_DYLD_CHAINED_FIXUPS imports and bind sites in arm64e Mach-O kernels."""
+          import os
+          import struct
+          import sys
+          from collections import Counter
+
+          LC_SEGMENT_64 = 0x19
+          LC_DYLD_CHAINED_FIXUPS = 0x80000034
+          PTR_ARM64E_KERNEL, PTR_64_KERNEL_CACHE = 7, 8
+
+
+          def analyze(path, label):
+              print('==== %s: %s' % (label, path))
+              if not os.path.exists(path):
+                  print('missing file')
+                  return
+              data = open(path, 'rb').read()
+              print('size', len(data))
+              magic, cputype, cpusub, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from('<8I', data, 0)
+              print('magic 0x%x cputype 0x%x filetype %d ncmds %d' % (magic, cputype, filetype, ncmds))
+              off = 32
+              found = None
+              segs = []
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from('<II', data, off)
+                  if cmd == LC_SEGMENT_64:
+                      name, vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<16s4Q', data, off + 8)
+                      segs.append((name.rstrip(b'\0').decode(), vmaddr, vmsize, fileoff, filesize))
+                  if cmd == LC_DYLD_CHAINED_FIXUPS:
+                      found = off
+                  off += cmdsize
+              for s in segs:
+                  print('  seg %-16s vmaddr 0x%x vmsize 0x%x fileoff 0x%x filesize 0x%x' % s)
+              base = next((s[1] for s in segs if s[3] == 0 and s[4]), segs[0][1])
+              print('base 0x%x' % base)
+              if not found:
+                  print('no LC_DYLD_CHAINED_FIXUPS')
+                  return
+              dataoff, datasize = struct.unpack_from('<II', data, found + 8)
+              ver, starts_off, imports_off, symbols_off, imports_count, imports_fmt, symbols_fmt = struct.unpack_from(
+                  '<7I', data, dataoff)
+              print('fixups dataoff 0x%x datasize 0x%x ver %d starts_off %d imports_off %d symbols_off %d '
+                    'imports_count %d imports_fmt %d symbols_fmt %d' % (
+                        dataoff, datasize, ver, starts_off, imports_off, symbols_off,
+                        imports_count, imports_fmt, symbols_fmt))
+              syms = []
+              symtab = dataoff + symbols_off
+              for k in range(imports_count):
+                  if imports_fmt == 1:
+                      v, = struct.unpack_from('<I', data, dataoff + imports_off + 4 * k)
+                      lib_ord, weak, noff, addend = v & 0xff, (v >> 8) & 1, v >> 9, 0
+                  elif imports_fmt == 2:
+                      v, addend = struct.unpack_from('<Ii', data, dataoff + imports_off + 8 * k)
+                      lib_ord, weak, noff = v & 0xff, (v >> 8) & 1, v >> 9
+                  elif imports_fmt == 3:
+                      v, addend = struct.unpack_from('<Qq', data, dataoff + imports_off + 16 * k)
+                      lib_ord, weak, noff = v & 0xffff, (v >> 16) & 1, v >> 32
+                  else:
+                      print('unsupported imports_fmt', imports_fmt)
+                      break
+                  if symtab + noff >= len(data):
+                      syms.append(('<bad name offset %d>' % noff, lib_ord, weak, addend))
+                      continue
+                  end = data.find(b'\0', symtab + noff)
+                  name = data[symtab + noff:end if end >= 0 else len(data)].decode('utf-8', 'replace')
+                  syms.append((name, lib_ord, weak, addend))
+              for idx, (name, lib_ord, weak, addend) in enumerate(syms):
+                  print('  import[%d] %s lib_ordinal=%d weak=%d addend=%d' % (idx, name, lib_ord, weak, addend))
+              table = dataoff + starts_off
+              count, = struct.unpack_from('<I', data, table)
+              print('starts segment count', count)
+              bind_sites = []
+              nonbind = 0
+              multi = 0
+              for index in range(count):
+                  relative, = struct.unpack_from('<I', data, table + 4 + 4 * index)
+                  if not relative:
+                      continue
+                  at = table + relative
+                  _, page_size, fmt, segment_offset, _, pages = struct.unpack_from('<IHHQIH', data, at)
+                  for page, start in enumerate(struct.unpack_from('<%dH' % pages, data, at + 22)):
+                      if start == 0xffff:
+                          continue
+                      if start & 0x8000:
+                          multi += 1
+                          continue
+                      site = base + segment_offset + page * page_size + start
+                      guard = 0
+                      while guard < 100000:
+                          guard += 1
+                          foff = None
+                          for name, vmaddr, vmsize, fileoff, filesize in segs:
+                              if vmaddr <= site < vmaddr + vmsize:
+                                  foff = fileoff + (site - vmaddr)
+                                  break
+                          if foff is None or foff + 8 > len(data):
+                              print('  site unmapped 0x%x' % site)
+                              break
+                          value, = struct.unpack_from('<Q', data, foff)
+                          if fmt == PTR_64_KERNEL_CACHE:
+                              step = (value >> 51) & 0xfff
+                              nonbind += 1
+                          elif fmt == PTR_ARM64E_KERNEL:
+                              auth = value >> 63
+                              if (value >> 62) & 1:
+                                  ordinal = value & 0xffff
+                                  bind_sites.append((site, auth, ordinal, value))
+                              else:
+                                  nonbind += 1
+                              step = (value >> 51) & 0x7ff
+                          else:
+                              print('  unsupported pointer format', fmt, 'segment', index)
+                              break
+                          if not step:
+                              break
+                          site += step * 4
+              print('nonbind pointers %d bind sites %d multistart pages %d' % (nonbind, len(bind_sites), multi))
+              c = Counter()
+              for site, auth, ordinal, value in bind_sites:
+                  name = syms[ordinal][0] if ordinal < len(syms) else '?ordinal=%d' % ordinal
+                  c[name] += 1
+              for name, n in c.most_common():
+                  print('  bind %s x%d' % (name, n))
+              for site, auth, ordinal, value in bind_sites[:60]:
+                  print('  site 0x%x auth %d ordinal %d raw 0x%016x' % (site, auth, ordinal, value))
+
+
+          if __name__ == '__main__':
+              for arg in sys.argv[1:]:
+                  label, _, path = arg.partition('=')
+                  if not path:
+                      path, label = label, 'image'
+                  analyze(path, label)
+          PYEOF
+
+      - name: Run Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter (arm64e builds)
+        id: swpac_tier1
+        if: matrix.arm64e == true && inputs.enable_swpac_tier1 == true && steps.kernel.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          WORK_DIR="${{ steps.prepare.outputs.work_dir }}"
+          KERNEL_MACHO="$WORK_DIR/kernel/kernel.macho"
+          if [ -f "$KERNEL_MACHO" ]; then
+            OUT_MACHO="$WORK_DIR/kernel/kernel.swpac.macho"
+            python3 device/scripts/rewrite-arm64e-pac.py \
+              "$KERNEL_MACHO" \
+              --output "$OUT_MACHO" \
+              --allow-arm64 --verify --stats --json | tee "$RUNNER_TEMP/swpac-tier1-${TARGET_ID}.json"
+            mv "$OUT_MACHO" "$KERNEL_MACHO"
+            python3 - "$WORK_DIR/kernel/kernel.json" "$KERNEL_MACHO" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          record_path, image_path = Path(sys.argv[1]), Path(sys.argv[2])
+          record = json.loads(record_path.read_text())
+          record['candidate_sha256'] = hashlib.sha256(image_path.read_bytes()).hexdigest()
+          record_path.write_text(json.dumps(record, indent=2) + '\n')
+          print('updated candidate_sha256 in', record_path)
+          PY
+            echo "Tier 1 rewritten $KERNEL_MACHO cleanly."
+          else
+            echo "kernel.macho not found at $KERNEL_MACHO; skipping Tier 1 rewrite."
+          fi
+
+      - name: Seal FIPS HMACs and source-built crypto POST (arm64e)
+        id: fips_and_source_seal
+        if: matrix.arm64e == true && steps.swpac_tier1.outcome == 'success' && steps.kernel.outcome == 'success'
+        run: |
+          set -euo pipefail
+          WORK_DIR="${{ steps.prepare.outputs.work_dir }}"
+          DEVICE_DIR="$PWD/device"
+          KERNEL_MACHO="$WORK_DIR/kernel/kernel.macho"
+          test -f "$KERNEL_MACHO"
+          python3 "$DEVICE_DIR/scripts/seal-fileset-fips-hmacs.py" "$KERNEL_MACHO"
+          # Optional panic-screen/entry-probe patch skipped: it needs Homebrew ld.lld (and Font.h), which this runner lacks.
+          export UNIXNU_XNU_ARCH=arm64e
+          export UNIXNU_IOS_VERSION=27.0
+          KARGS="$(python3 - "$DEVICE_DIR/board.toml" "$OS_PROFILE" <<'PY'
+          import sys, tomllib
+          board = tomllib.load(open(sys.argv[1], 'rb'))
+          prof = sys.argv[2]
+          for key, val in board.get('os_overrides', {}).items():
+              if key == prof or key.startswith(prof + '-') or key.startswith(prof):
+                  args = val.get('payload', {}).get('kernel_args')
+                  if args:
+                      print(' '.join(args)); sys.exit(0)
+          raise SystemExit('kernel_args not found for ' + prof)
+          PY
+          )"
+          if [ -n "${EXTRA_BOOT_ARGS:-}" ]; then KARGS="$KARGS $EXTRA_BOOT_ARGS"; fi
+          echo "kernel_args bytes: ${#KARGS}"
+          SEAL_SRC="$WORK_DIR/tree/scripts/seal-source-crypto-kernel.py"
+          if [ ! -f "$SEAL_SRC" ]; then SEAL_SRC="$PWD/unixnu-deps/UniXNU/scripts/seal-source-crypto-kernel.py"; fi
+          python3 "$SEAL_SRC" "$KERNEL_MACHO" --kernel-args "$KARGS"
+          python3 - "$WORK_DIR/kernel/kernel.json" "$KERNEL_MACHO" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          rp, ip = Path(sys.argv[1]), Path(sys.argv[2])
+          rec = json.loads(rp.read_text()); rec['candidate_sha256'] = hashlib.sha256(ip.read_bytes()).hexdigest()
+          rp.write_text(json.dumps(rec, indent=2) + '\n')
+          print('updated candidate_sha256 after seals:', rec['candidate_sha256'])
+          PY
+          echo "FIPS and source crypto seals applied."
+
+      - name: Build payload (FAT ESP with kernel, ADT, and boot args)
+        id: payload
+        if: steps.kernel.outcome == 'success'
+        continue-on-error: true
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || '0123456789abcdef' }}
+          UNIXNU_GPU_BACKEND: native
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          EXTRA_ARGS=()
+          if [ -n "$EXTRA_BOOT_ARGS" ]; then
+            for kv in $EXTRA_BOOT_ARGS; do
+              EXTRA_ARGS+=(--kernel-arg "$kv")
+            done
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu build payload -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" \
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} 2>&1 | tee "$RUNNER_TEMP/payload-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Build userdata (dry-run by default; full when build_userdata=true)
+        id: userdata
+        if: steps.kernel.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          UD_ARGS=(--dry-run)
+          if [ "$BUILD_USERDATA" = "true" ]; then
+            UD_ARGS=()
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu build userdata -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" ${UD_ARGS[@]+"${UD_ARGS[@]}"} 2>&1 | tee "$RUNNER_TEMP/userdata-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Pack flashable Android boot.img (with uefi-pipa SILICIUM_UEFI.fd + pipa.dtb)
+        id: bootimg
+        if: steps.uefi_assets.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          UEFI_DIR="$PWD/unixnu-deps/uefi-pipa"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          RAMDISK_ARGS=()
+          if [ "${{ steps.payload.outcome }}" != "success" ]; then
+            RAMDISK_ARGS=(--ramdisk none)
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu bootimg -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" \
+            --uefi "$UEFI_DIR" \
+            --dtb "$UEFI_DIR/Resources/DTBs/pipa.dtb" \
+            ${RAMDISK_ARGS[@]+"${RAMDISK_ARGS[@]}"} 2>&1 | tee "$RUNNER_TEMP/bootimg-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Stage build logs and outputs for artifact upload
+        id: stage
+        if: always()
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/artifacts-${TARGET_ID}"
+          mkdir -p "$STAGE/logs"
+          WORK_DIR="${{ steps.prepare.outputs.work_dir || '' }}"
+
+          cp "$RUNNER_TEMP"/*"${TARGET_ID}".log "$STAGE/logs/" 2>/dev/null || true
+          cp "$RUNNER_TEMP"/*"${TARGET_ID}".json "$STAGE/logs/" 2>/dev/null || true
+          if [ -d "$RUNNER_TEMP/diag-${TARGET_ID}" ]; then
+            cp -r "$RUNNER_TEMP/diag-${TARGET_ID}"/* "$STAGE/logs/" 2>/dev/null || true
+          fi
+          if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR/logs" ]; then
+            cp "$WORK_DIR"/logs/*.log "$STAGE/logs/" 2>/dev/null || true
+          fi
+          if [ -n "$WORK_DIR" ]; then
+            for meta in boot/boot.json payload/payload.json userdata/userdata-root.json; do
+              if [ -f "$WORK_DIR/$meta" ]; then
+                cp "$WORK_DIR/$meta" "$STAGE/logs/$(basename "$meta")"
+              fi
+            done
+            if [ -f "$WORK_DIR/boot/boot.img" ]; then
+              cp "$WORK_DIR/boot/boot.img" "$STAGE/boot-${TARGET_ID}.img"
+              shasum -a 256 "$STAGE/boot-${TARGET_ID}.img" | tee "$STAGE/boot-${TARGET_ID}.sha256"
+            fi
+          fi
+          ls -la "$STAGE" "$STAGE/logs"
+
+      - name: Upload build logs and boot.img artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-${{ matrix.id }}-build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/artifacts-${{ matrix.id }}
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish step summary and propagate step failures
+        if: always()
+        run: |
+          {
+            echo "## UniXNU pipa macOS build: \`${TARGET_ID}\` (\`${DEFCONFIG}\`)"
+            echo
+            echo "| Step | Outcome |"
+            echo "| --- | --- |"
+            echo "| prepare | ${{ steps.prepare.outcome }} |"
+            echo "| uefi_assets (\`${UEFI_RELEASE_TAG}\`) | ${{ steps.uefi_assets.outcome }} |"
+            echo "| kernel | ${{ steps.kernel.outcome }} |"
+            echo "| swpac_tier1 | ${{ steps.swpac_tier1.outcome }} |"
+            echo "| payload | ${{ steps.payload.outcome }} |"
+            echo "| userdata | ${{ steps.userdata.outcome }} |"
+            echo "| bootimg | ${{ steps.bootimg.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ steps.kernel.outcome }}" != "success" ] || [ "${{ steps.payload.outcome }}" != "success" ] || [ "${{ steps.bootimg.outcome }}" != "success" ]; then
+            echo "::error::Build for ${TARGET_ID} did not complete cleanly (kernel=${{ steps.kernel.outcome }}, payload=${{ steps.payload.outcome }}, bootimg=${{ steps.bootimg.outcome }}). Check uploaded logs artifact."
+            exit 1
+          fi
