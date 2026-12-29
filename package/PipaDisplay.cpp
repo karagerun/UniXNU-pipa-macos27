@@ -1430,38 +1430,58 @@ void dpu6BackendStop(void *) {
 
 bool dpu6BackendCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
     if (!layers || layerCount == 0u || layerCount > gCachedDpuLayers) return false;
+    // GopFramebuffer passes the full per-slot layer array (index = layer slot, length
+    // native_dpu::kMaxLayers) with inactive slots flagged active=false. The DPU6 planner
+    // expects a dense list of active layers, so compact active layers before planning.
+    native_dpu::LayerDesc active[DPU6_ML_MAX_LAYERS];
+    uint32_t activeCount = 0u;
+    for (uint32_t i = 0u; i < layerCount && i < DPU6_ML_MAX_LAYERS; ++i) {
+        if (layers[i].active) active[activeCount++] = layers[i];
+    }
+    if (activeCount == 0u) return false;
     const int allowUbwc = native_dpu_ubwc_ready() ? 1 : 0;
     const int allowXr10 = (gCachedDpuXr10 != 0u) ? 1 : 0;
-    if (layerCount == 1u) {
-        const auto &l = layers[0];
-        if (!l.active || l.geom.scaled()) return false;
-        // Fullscreen single-layer fast validation (also supports sub-rect when ML is initialized)
-        if (l.geom.dx == 0u && l.geom.dy == 0u &&
-            l.geom.sw == DPU6_PANEL_WIDTH && l.geom.sh == DPU6_PANEL_HEIGHT) {
-            const bool xr10_ok = (allowXr10 != 0) && (dpu6_is_xr10_format(l.format) != 0);
-            if (l.format != native_dpu::kFmtBgra8 && !xr10_ok) return false;
-            if (l.ubwc.active) {
-                if (!allowUbwc) return false;
-                dpu6_ml_layer_t ml = dpu6ToMlLayer(l, 0u);
-                return dpu6_ubwc4_validate(&ml.ubwc, l.geom.sw, l.geom.sh) == 1;
+    if (activeCount == 1u) {
+        const auto &l = active[0];
+        if (!l.geom.scaled()) {
+            // Fullscreen single-layer fast validation (also supports sub-rect when ML is initialized)
+            if (l.geom.dx == 0u && l.geom.dy == 0u &&
+                l.geom.sw == DPU6_PANEL_WIDTH && l.geom.sh == DPU6_PANEL_HEIGHT) {
+                const bool xr10_ok = (allowXr10 != 0) && (dpu6_is_xr10_format(l.format) != 0);
+                if (l.format != native_dpu::kFmtBgra8 && !xr10_ok) return false;
+                if (l.ubwc.active) {
+                    if (!allowUbwc) return false;
+                    dpu6_ml_layer_t ml = dpu6ToMlLayer(l, 0u);
+                    return dpu6_ubwc4_validate(&ml.ubwc, l.geom.sw, l.geom.sh) == 1;
+                }
+                return l.stride >= l.geom.sw * 4u && l.stride <= DPU6_SSPP_MAX_STRIDE &&
+                       (l.stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) == 0u;
             }
-            return l.stride >= l.geom.sw * 4u && l.stride <= DPU6_SSPP_MAX_STRIDE &&
-                   (l.stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) == 0u;
         }
     }
     if (!gDpu6Ml.initialized) return false;
     dpu6_ml_layer_t mlLayers[DPU6_ML_MAX_LAYERS];
-    for (uint32_t i = 0u; i < layerCount; ++i) {
-        mlLayers[i] = dpu6ToMlLayer(layers[i], i);
+    for (uint32_t i = 0u; i < activeCount; ++i) {
+        mlLayers[i] = dpu6ToMlLayer(active[i], i);
     }
     dpu6_ml_plan_t plan;
-    return dpu6_ml_plan(&gDpu6Ml, mlLayers, layerCount, allowUbwc, allowXr10, &plan) == 0;
+    return dpu6_ml_plan(&gDpu6Ml, mlLayers, activeCount, allowUbwc, allowXr10, &plan) == 0;
 }
 
 bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount,
                                       uint32_t backgroundArgb, bool fastFlip, uint64_t *outLatchHint) {
     if (!layers || layerCount == 0u || layerCount > gCachedDpuLayers) return false;
     if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return false;
+    // Sparse slot arrays from GopFramebuffer carry inactive entries; the DPU6 planner and
+    // present path need a dense array of active layers.
+    native_dpu::LayerDesc active[DPU6_ML_MAX_LAYERS];
+    uint32_t activeCount = 0u;
+    for (uint32_t i = 0u; i < layerCount && i < DPU6_ML_MAX_LAYERS; ++i) {
+        if (layers[i].active) active[activeCount++] = layers[i];
+    }
+    if (activeCount == 0u) return false;
+    layers = active;
+    layerCount = activeCount;
 
     const bool singleFullscreen = (layerCount == 1u) && layers[0].active &&
                                   !layers[0].geom.scaled() &&
