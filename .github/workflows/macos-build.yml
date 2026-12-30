@@ -210,7 +210,10 @@ jobs:
           fi
 
           if command -v rustup >/dev/null 2>&1; then
-            echo "Installing rust-src for the active Rust toolchain (NativeMetal -Z build-std)"
+            echo "Installing Rust 1.98.0 with rust-src (m2v Turnip bridge -Z build-std) and rust-src for the active toolchain"
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src || rustup toolchain install 1.98.0 --profile minimal
+            rustup component add rust-src --toolchain 1.98.0
+            rustup target add aarch64-apple-darwin --toolchain 1.98.0 || true
             rustup component add rust-src
             rustup component list --installed | grep -E '^rust-src' || true
           fi
