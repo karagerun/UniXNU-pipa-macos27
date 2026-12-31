@@ -733,9 +733,9 @@ jobs:
           s = p.read_text()
           reps = [
               ('            refusals.push(format!("runtime floor: {why:?}"));',
-               '            let items: Vec<String> = why.missing.iter().map(ToString::to_string).collect();\n            refusals.push(format!("floor: {}", items.join("; ")));'),
+               '            let full: Vec<String> = why.missing.iter().map(|m| m.to_string()).collect();\n            eprintln!("[bridge] floor missing: {}", full.join("; "));\n            let items: Vec<String> = full.iter().map(|t| t.split("Features.").nth(1).unwrap_or(t).to_string()).collect();\n            refusals.push(format!("floor: {}", items.join(",")));'),
               ('            Err(why) => refusals.push(format!("device creation: {why:?}")),',
-               '            Err(why) => refusals.push(format!("dev: {why}")),'),
+               '            Err(why) => { eprintln!("[bridge] dev error: {why}"); refusals.push(format!("dev: {why}")); },'),
               ('    Err(format!("no bundled Vulkan device meets the runtime contract: {}", refusals.join("; ")))',
                '    if refusals.is_empty() {\n        return Err("vk: 0 physical devices".into());\n    }\n    Err(format!("vk: {}", refusals.join("; ")))'),
           ]
