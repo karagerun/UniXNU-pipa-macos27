@@ -698,11 +698,33 @@ jobs:
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || '0123456789abcdef' }}
           UNIXNU_GPU_BACKEND: m2v
+          WORK_DIR: ${{ steps.prepare.outputs.work_dir }}
         run: |
           set -euo pipefail
           UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
           DEVICE_DIR="$PWD/device"
           OUT_DIR="$PWD/out"
+          # Adreno 650 compatibility for the metal2vulkan runtime (shared memory fallback and
+          # optional 8-bit SSBO): append the device patch to the bridge's recorded patch series.
+          test -f "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py"
+          test -f "$DEVICE_DIR/patches/metal/0015-runtime-a650-floor-compat.patch"
+          cp "$DEVICE_DIR/patches/metal/0015-runtime-a650-floor-compat.patch" \
+             "$WORK_DIR/tree/drivers/AdrenoMetal/bridge/patches/0015-runtime-a650-floor-compat.patch"
+          python3 - "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py" <<'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          name = "0015-runtime-a650-floor-compat.patch"
+          if name not in s:
+              anchor = "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
+              if anchor not in s:
+                  raise SystemExit("anchor for 0014 not found in build-adreno-metal-bridge.py")
+              p.write_text(s.replace(anchor, anchor + "    '" + name + "',\n", 1))
+          print("bridge patch list includes", name)
+          PY
+          grep -n '0015-runtime-a650-floor-compat' "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py"
           OS_ARGS=()
           if [ -n "$OS_FLAG" ]; then
             OS_ARGS=(--os "$OS_FLAG")
