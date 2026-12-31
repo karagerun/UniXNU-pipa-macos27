@@ -725,6 +725,29 @@ jobs:
           print("bridge patch list includes", name)
           PY
           grep -n '0015-runtime-a650-floor-compat' "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py"
+          # Short refusal text so the kernel's 64-byte plugin report row can carry the reason.
+          python3 - "$WORK_DIR/tree/drivers/AdrenoMetal/bridge/NativeMetalBridge.rs" <<'PY2'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          reps = [
+              ('            refusals.push(format!("runtime floor: {why:?}"));',
+               '            let items: Vec<String> = why.missing.iter().map(ToString::to_string).collect();\n            refusals.push(format!("floor: {}", items.join("; ")));'),
+              ('            Err(why) => refusals.push(format!("device creation: {why:?}")),',
+               '            Err(why) => refusals.push(format!("dev: {why}")),'),
+              ('    Err(format!("no bundled Vulkan device meets the runtime contract: {}", refusals.join("; ")))',
+               '    if refusals.is_empty() {\n        return Err("vk: 0 physical devices".into());\n    }\n    Err(format!("vk: {}", refusals.join("; ")))'),
+          ]
+          for old, new in reps:
+              if old in s:
+                  s = s.replace(old, new, 1)
+              elif new not in s:
+                  raise SystemExit('bridge refusal anchor not found: ' + old[:60])
+          p.write_text(s)
+          print('bridge refusal text shortened')
+          PY2
+          grep -n 'dev: {why}\|no bundled Vulkan' "$WORK_DIR/tree/drivers/AdrenoMetal/bridge/NativeMetalBridge.rs" | head -5
           OS_ARGS=()
           if [ -n "$OS_FLAG" ]; then
             OS_ARGS=(--os "$OS_FLAG")
