@@ -706,25 +706,30 @@ jobs:
           OUT_DIR="$PWD/out"
           # Adreno 650 compatibility for the metal2vulkan runtime (shared memory fallback and
           # optional 8-bit SSBO): append the device patch to the bridge's recorded patch series.
-          test -f "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py"
+          # NOTE: `unixnu build payload` re-assembles the tree and copies scripts from the UniXNU
+          # checkout over tree/scripts, so the source script itself must be patched.
+          test -f "$UNIXNU_DIR/scripts/build-adreno-metal-bridge.py"
           test -f "$DEVICE_DIR/patches/metal/0015-runtime-a650-floor-compat.patch"
           cp "$DEVICE_DIR/patches/metal/0015-runtime-a650-floor-compat.patch" \
              "$WORK_DIR/tree/drivers/AdrenoMetal/bridge/patches/0015-runtime-a650-floor-compat.patch"
-          python3 - "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py" <<'PY'
+          python3 - "$UNIXNU_DIR/scripts/build-adreno-metal-bridge.py" "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py" <<'PY'
           import sys
           from pathlib import Path
 
-          p = Path(sys.argv[1])
-          s = p.read_text()
           name = "0015-runtime-a650-floor-compat.patch"
-          if name not in s:
-              anchor = "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
-              if anchor not in s:
-                  raise SystemExit("anchor for 0014 not found in build-adreno-metal-bridge.py")
-              p.write_text(s.replace(anchor, anchor + "    '" + name + "',\n", 1))
-          print("bridge patch list includes", name)
+          for arg in sys.argv[1:]:
+              p = Path(arg)
+              if not p.is_file():
+                  continue
+              s = p.read_text()
+              if name not in s:
+                  anchor = "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
+                  if anchor not in s:
+                      raise SystemExit("anchor for 0014 not found in " + str(p))
+                  p.write_text(s.replace(anchor, anchor + "    '" + name + "',\n", 1))
+              print("bridge patch list includes", name, "in", p)
           PY
-          grep -n '0015-runtime-a650-floor-compat' "$WORK_DIR/tree/scripts/build-adreno-metal-bridge.py"
+          grep -n '0015-runtime-a650-floor-compat' "$UNIXNU_DIR/scripts/build-adreno-metal-bridge.py"
           # Short refusal text so the kernel's 64-byte plugin report row can carry the reason.
           python3 - "$WORK_DIR/tree/drivers/AdrenoMetal/bridge/NativeMetalBridge.rs" <<'PY2'
           import sys
