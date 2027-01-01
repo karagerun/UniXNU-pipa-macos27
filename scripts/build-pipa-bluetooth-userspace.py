@@ -119,6 +119,58 @@ if args.target == "macos27":
         directories["bin"] = "bt-bin"
         directories["Library/LaunchDaemons"] = "bt-daemons"
 
+    # Auto-landscape (270 deg, camera/pen strip on top) + runtime `rot` CLI for Xiaomi Pad 6.
+    # WindowServer rotates PipaMacHidInput absolute coordinates in lockstep with SLSSetDisplayRotation,
+    # so kernel pipa-rot stays 0 and both finger touch and stylus align 1:1 in Landscape and Portrait.
+    rot_script = """#!/bin/sh
+DEG="${1:-270}"
+KEEP="${2:-keep}"
+run_rot() {
+  /usr/bin/osascript -l JavaScript -e "
+    ObjC.import('CoreGraphics');
+    ObjC.bindFunction('SLSSetDisplayRotation', ['int', ['uint32', 'uint32']]);
+    var d = \\$.CGMainDisplayID();
+    var before = \\$.CGDisplayBounds(d);
+    var rc = \\$.SLSSetDisplayRotation(d, $1);
+    var after = \\$.CGDisplayBounds(d);
+    var ok = (rc === 0 && after.size.width > after.size.height) ? 'OK' : 'NO';
+    ok + ' id=' + d + ' rc=' + rc + ' ' + before.size.width + 'x' + before.size.height + ' -> ' + after.size.width + 'x' + after.size.height;
+  "
+}
+if [ "$KEEP" = "auto" ]; then
+  n=0
+  while [ $n -lt 30 ]; do
+    out=$(run_rot "$DEG" 2>/dev/null)
+    case "$out" in
+      OK*) exit 0 ;;
+    esac
+    /bin/sleep 1
+    n=$((n+1))
+  done
+  exit 0
+fi
+run_rot "$DEG"
+if [ "$DEG" != "0" ] && [ "$KEEP" != "keep" ]; then
+  echo "Reverting to 0 in 15s (pass '$DEG keep' to stay)..."
+  /bin/sleep 15
+  run_rot 0
+fi
+"""
+    rot_path = userland / "bin/rot"
+    rot_path.write_bytes(rot_script.encode("utf-8"))
+    rot_path.chmod(0o755)
+
+    launch_agents = out / "launch-agents"
+    launch_agents.mkdir(exist_ok=True)
+    landscape_agent = {
+        "Label": "org.unixnu.landscape",
+        "LimitLoadToSessionType": ["Aqua", "LoginWindow"],
+        "ProgramArguments": ["/private/var/ngpu/sbin/rot", "270", "auto"],
+        "RunAtLoad": True,
+    }
+    (launch_agents / "org.unixnu.landscape.plist").write_bytes(plistlib.dumps(landscape_agent))
+    directories["Library/LaunchAgents"] = "launch-agents"
+
 report["directories"] = directories
 marker = dict(
     native_input_sha256=report["native_input_sha256"],
