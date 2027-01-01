@@ -256,10 +256,12 @@ class PipaMacHidInput : public IOHIDDevice {
         int8_t tiltY = static_cast<int8_t>((detail >> 24) & 0xffu);
         if (tiltX < -90) tiltX = -90; else if (tiltX > 90) tiltX = 90;
         if (tiltY < -90) tiltY = -90; else if (tiltY > 90) tiltY = 90;
+        const uint16_t clampedY = y > 32767u ? 32767u : static_cast<uint16_t>(y);
+        const uint16_t outY = self->invertPointerY ? static_cast<uint16_t>(32767u - clampedY) : clampedY;
         const unsigned char report[11] = {
             5, static_cast<unsigned char>(tip ? 3 : 0), 1,
             static_cast<unsigned char>(x), static_cast<unsigned char>(x >> 8),
-            static_cast<unsigned char>(y), static_cast<unsigned char>(y >> 8),
+            static_cast<unsigned char>(outY & 0xffu), static_cast<unsigned char>((outY >> 8) & 0xffu),
             static_cast<unsigned char>(pressure & 0xffu), static_cast<unsigned char>((pressure >> 8) & 0x0fu),
             static_cast<unsigned char>(static_cast<uint8_t>(tiltX)),
             static_cast<unsigned char>(static_cast<uint8_t>(tiltY)),
@@ -277,8 +279,13 @@ class PipaMacHidInput : public IOHIDDevice {
             st.prev_x[j] = prevX[j];
             st.prev_y[j] = prevY[j];
         }
+        int flipYs[TOUCH_FINGERS];
+        const unsigned n = count > TOUCH_FINGERS ? TOUCH_FINGERS : count;
+        for (unsigned i = 0; i < n; ++i) {
+            flipYs[i] = invertPointerY ? (20320 - ys[i]) : ys[i];
+        }
         unsigned char report[1 + TOUCH_FINGERS * 6 + 1];
-        const unsigned slot = pipa_mt_build_screen_report62(&st, count, ids, xs, ys, 30480, 20320, report);
+        const unsigned slot = pipa_mt_build_screen_report62(&st, n, ids, xs, flipYs, 30480, 20320, report);
         for (unsigned j = 0; j < PIPA_MT_MAX_CONTACTS; ++j) {
             prevIds[j] = st.prev_ids[j];
             prevX[j] = st.prev_x[j];
@@ -631,6 +638,8 @@ public:
         if (touchRole || penRole) setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);   // all fingers of a report as one event
         if (!IOHIDDevice::start(provider)) return false;
         registerService();
+        unsigned flipY = 1;
+        if (PE_parse_boot_argn("pipa-touch-flipy", &flipY, sizeof(flipY))) invertPointerY = flipY != 0;
         if (touchRole || penRole) {
             screenTimer = IOTimerEventSource::timerEventSource(this, screenTick);
             if (screenTimer && inputLoop->addEventSource(screenTimer) == kIOReturnSuccess) screenTimer->setTimeoutMS(1);
@@ -638,8 +647,6 @@ public:
             IOLog("PipaTouch: native %s on\n", penRole ? "pen" : "touch screen");
             return true;
         }
-        unsigned flipY = 1;
-        if (PE_parse_boot_argn("pipa-touch-flipy", &flipY, sizeof(flipY))) invertPointerY = flipY != 0;
         unsigned percent = 0;
         if (PE_parse_boot_argn("pipa-scroll", &percent, sizeof(percent)) && percent <= 400) scrollPercent = percent;
         scroll.scale = static_cast<int>(scrollPercent);
