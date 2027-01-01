@@ -96,7 +96,7 @@ index 0554aa8..76147d8 100644
  void sleh_synchronous(arm_context_t *, uint64_t, vm_offset_t, bool);
  
  
-@@ -665,12 +669,101 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
+@@ -665,12 +669,106 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
  	    state->pc, state->cpsr, state->esr, state->far);
  }
  
@@ -125,9 +125,14 @@ index 0554aa8..76147d8 100644
 +	void *ns64 = is_neon_saved_state64(&context->ns) ? (void *)neon_state64(&context->ns) : NULL;
 +	int handled = 0;
 +	if (!is_el1) {
++		/* Enable IRQs during EL0 emulation so copyin()/copyout() on compressed or
++		 * demand-paged user pages (LDAPUR/STLUR/LDAPR/LDRAA/safeRead32) can
++		 * invoke vm_fault() in handle_kernel_abort() instead of returning EFAULT. */
++		boolean_t prev_intr = ml_set_interrupts_enabled(TRUE);
 +		handled = (&pipa_swpac_handle_sleh_ctx != NULL)
 +		    ? pipa_swpac_handle_sleh_ctx(ss64, ns64, esr, 0)
 +		    : pipa_swpac_handle_sleh(ss64, esr, 0);
++		ml_set_interrupts_enabled(prev_intr);
 +	} else {
 +		unsigned int cpu = (unsigned int)cpu_number();
 +		if (cpu >= MAX_CPUS) {
@@ -198,7 +203,7 @@ index 0554aa8..76147d8 100644
  	switch (class) {
  	case ESR_EC_UNCATEGORIZED:
  	{
-@@ -804,6 +898,14 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +903,14 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
