@@ -62,12 +62,22 @@ for name, spec in QCA6390_FILES.items():
         for tmpl in MIRRORS:
             url = tmpl.format(name=name)
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "UniXNU-pipa-build"})
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    data = resp.read()
+                res = subprocess.run(
+                    ["curl", "-fsSL", "--retry", "3", "--max-time", "90", "-A", "UniXNU-pipa-build", url],
+                    check=True,
+                    capture_output=True,
+                )
+                data = res.stdout
                 break
             except Exception as exc:
                 last_err = exc
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "UniXNU-pipa-build"})
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        data = resp.read()
+                    break
+                except Exception as exc2:
+                    last_err = exc2
         if data is None:
             raise SystemExit(f"Failed to download QCA6390 {name}: {last_err}")
     if len(data) < spec["min_bytes"] or not data.startswith(spec["magic"]):
@@ -76,6 +86,9 @@ for name, spec in QCA6390_FILES.items():
         raise SystemExit("Refusing WOA amss.bin (WLAN.HST.1.0.1.c8-00400 clashes with BT coex)")
     (fw_out / name).write_bytes(data)
     print(f"staged QCA6390 {name}: {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()[:16]}")
+
+if not (component / "out/source-identity.json").is_file():
+    subprocess.run([sys.executable, str(component / "tools/fetch-sources.py")], check=True)
 
 macos = args.target == "macos27"
 supplicant_target = "macos" if macos else "ios"
