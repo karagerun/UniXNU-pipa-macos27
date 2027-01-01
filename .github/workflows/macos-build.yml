@@ -45,7 +45,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: macos-build-${{ github.ref }}-${{ inputs.os_profile }}-${{ github.run_id }}
@@ -245,6 +245,7 @@ jobs:
           git -C unixnu-deps/Ath12kWifi remote add origin https://github.com/UniXNU/Ath12kWifi.git
           git -C unixnu-deps/Ath12kWifi fetch --depth 1 origin aa9a1b024ffb5ca782fda6a4f43c23e32f5383af
           git -C unixnu-deps/Ath12kWifi checkout FETCH_HEAD
+          python3 unixnu-deps/Ath12kWifi/tools/fetch-sources.py
           git clone --depth 1 https://github.com/UniXNU/QcaBluetooth.git unixnu-deps/QcaBluetooth
           git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-pipa
 
@@ -859,6 +860,27 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Publish GitHub Release with boot.img and logs
+        if: steps.kernel.outcome == 'success' && steps.payload.outcome == 'success' && steps.bootimg.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/artifacts-${TARGET_ID}"
+          IMG="$STAGE/boot-${TARGET_ID}.img"
+          test -f "$IMG"
+          tar -czf "$STAGE/build-logs-${TARGET_ID}.tar.gz" -C "$STAGE" logs
+          TAG="pipa-${TARGET_ID}-latest"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IMG" "$STAGE/boot-${TARGET_ID}.sha256" "$STAGE/build-logs-${TARGET_ID}.tar.gz" -R "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$IMG" "$STAGE/boot-${TARGET_ID}.sha256" "$STAGE/build-logs-${TARGET_ID}.tar.gz" \
+              -R "${{ github.repository }}" \
+              --prerelease --title "UniXNU pipa ${TARGET_ID} (latest)" \
+              --notes "Automated build from run ${GITHUB_RUN_ID} (${GITHUB_SHA})."
+          fi
+
       - name: Publish step summary and propagate step failures
         if: always()
         run: |
@@ -877,6 +899,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "${{ steps.kernel.outcome }}" != "success" ] || [ "${{ steps.payload.outcome }}" != "success" ] || [ "${{ steps.bootimg.outcome }}" != "success" ]; then
+            STAGE="$RUNNER_TEMP/artifacts-${TARGET_ID}"
+            for lf in "$STAGE/logs/runtime.log" "$STAGE/logs/kernel-${TARGET_ID}.log" "$STAGE/logs/payload-${TARGET_ID}.log"; do
+              if [ -f "$lf" ]; then
+                echo "=== Tail of $(basename "$lf") ==="
+                tail -n 40 "$lf" || true
+                TAIL_ONE=$(tail -n 12 "$lf" | tr '\n' ' ' | cut -c1-800)
+                echo "::error::$(basename "$lf"): ${TAIL_ONE}"
+              fi
+            done
             echo "::error::Build for ${TARGET_ID} did not complete cleanly (kernel=${{ steps.kernel.outcome }}, payload=${{ steps.payload.outcome }}, bootimg=${{ steps.bootimg.outcome }}). Check uploaded logs artifact."
             exit 1
           fi
