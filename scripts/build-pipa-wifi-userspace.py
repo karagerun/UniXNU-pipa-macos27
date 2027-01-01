@@ -107,6 +107,7 @@ binary.chmod(0o755)
 rewriter = root / "scripts/rewrite-arm64e-pac.py"
 if rewriter.is_file():
     subprocess.run([sys.executable, str(rewriter), str(binary), "--in-place", "--allow-arm64", "--verify"], check=True)
+    binary.chmod(0o755)
 
 entitlements = out / "entitlements.plist"
 entitlements.write_bytes(plistlib.dumps({} if macos else {"com.apple.private.security.no-container": True}))
@@ -117,6 +118,7 @@ subprocess.run(
     ],
     check=True,
 )
+binary.chmod(0o755)
 subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
 detail = subprocess.run(["codesign", "--display", "--verbose=4", str(binary)], check=True, capture_output=True, text=True).stderr
 match = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Stage 4K-signed QcaBluetooth userland (BlueTool, patched bluetoothd, QcaBTType0.dylib)
-and LaunchDaemon reloader shim for Xiaomi Pad 6 (pipa, SM8250-AC) macOS 27.3."""
+"""Stage 4K-signed, Tier-1 SW-PAC-rewritten QcaBluetooth userland (BlueTool, patched bluetoothd,
+QcaBTType0.dylib) and LaunchDaemon reloader shim for Xiaomi Pad 6 (pipa, SM8250-AC) macOS 27.3."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 
@@ -50,6 +51,45 @@ subprocess.run(
     check=True,
 )
 report = json.loads((userland / "report.json").read_text())
+
+# Tier-1 SW-PAC static rewrite for ARMv8.2-A SM8250: eliminates billions of runtime EL0 PAC traps
+# in bluetoothd (~54k PAC/LDAPR instructions) while preserving Apple identifier & entitlements.
+rewriter = root / "scripts/rewrite-arm64e-pac.py"
+if rewriter.is_file():
+    for relative in ("bin/BlueTool", "bin/bluetoothd", "lib/QcaBTType0.dylib"):
+        target_bin = userland / relative
+        if not target_bin.is_file():
+            continue
+        subprocess.run(
+            [sys.executable, str(rewriter), str(target_bin), "--in-place", "--allow-arm64", "--verify", "--stats"],
+            check=True,
+        )
+        target_bin.chmod(0o755)
+        subprocess.run(
+            [
+                "codesign", "--force", "--sign", "-", "--pagesize", args.pagesize,
+                "--preserve-metadata=identifier,entitlements,flags", str(target_bin),
+            ],
+            check=True,
+        )
+        target_bin.chmod(0o755)
+        subprocess.run(["codesign", "--verify", "--strict", str(target_bin)], check=True)
+        detail = subprocess.run(
+            ["codesign", "--display", "--verbose=4", str(target_bin)],
+            check=True, capture_output=True, text=True,
+        ).stderr
+        cdhash = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
+        ident = re.search(r"^Identifier=(.+)$", detail, re.M)
+        if not cdhash or not ident:
+            raise SystemExit(f"Missing code signature identity after SW-PAC rewrite: {relative}")
+        report["files"][relative] = {
+            "cdhash": cdhash[1],
+            "identifier": ident[1],
+            "sha256": hashlib.sha256(target_bin.read_bytes()).hexdigest(),
+            "bytes": target_bin.stat().st_size,
+        }
+    report["sw_pac_rewritten"] = True
+    (userland / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 
 # Pipa embeds QCA6390 BT firmware (htbtfw20.tlv / htnv20.bin) inside the kernel, so no BT firmware blobs are staged here.
 # On macOS 27.3, also stage the LaunchDaemon reloader so launchd runs our ad-hoc signed BlueTool & bluetoothd cleanly.
