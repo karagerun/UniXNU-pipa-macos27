@@ -171,6 +171,38 @@ fi
     (launch_agents / "org.unixnu.landscape.plist").write_bytes(plistlib.dumps(landscape_agent))
     directories["Library/LaunchAgents"] = "launch-agents"
 
+    # Auto-bootstrap com.apple.MenuBarAgent (macOS 27.3 skips it when MenuBar/MenuBarQFA flag is absent)
+    # and ensure AppCryptex symlink stays wired so Safari never turns into a '?' Dock icon.
+    menubar_sh = """#!/bin/sh
+if [ -d /Volumes/AppCryptex/System/Applications/Safari.app ] && [ ! -L /private/var/ngpu/preboot/Cryptexes/App ]; then
+  /bin/rmdir /private/var/ngpu/preboot/Cryptexes/App 2>/dev/null && /bin/ln -s /Volumes/AppCryptex /private/var/ngpu/preboot/Cryptexes/App 2>/dev/null
+fi
+n=0
+while [ $n -lt 45 ]; do
+  if /usr/bin/pgrep -x ControlCenter >/dev/null 2>&1; then
+    break
+  fi
+  /bin/sleep 1
+  n=$((n+1))
+done
+/bin/launchctl enable gui/501/com.apple.MenuBarAgent >/dev/null 2>&1
+/bin/launchctl bootstrap gui/501 /System/Library/LaunchAgents/com.apple.MenuBarAgent.plist >/dev/null 2>&1
+/usr/bin/su -l unixnu -c '/usr/bin/defaults write com.apple.controlcenter AutoHideMenuBarOption -int 0; /usr/bin/defaults write -g _HIHideMenuBar -bool false' >/dev/null 2>&1
+/bin/sleep 1
+/usr/bin/killall ControlCenter SystemUIServer >/dev/null 2>&1
+exit 0
+"""
+    mb_path = bt_bin / "unixnu-menubar-fix.sh"
+    mb_path.write_bytes(menubar_sh.encode("utf-8"))
+    mb_path.chmod(0o755)
+    mb_job = {
+        "Label": "org.unixnu.menubarfix",
+        "ProgramArguments": ["/bin/sh", "/private/var/ngpu/bin/unixnu-menubar-fix.sh"],
+        "RunAtLoad": True,
+        "UserName": "root",
+    }
+    (bt_daemons / "org.unixnu.menubarfix.plist").write_bytes(plistlib.dumps(mb_job))
+
 report["directories"] = directories
 marker = dict(
     native_input_sha256=report["native_input_sha256"],
